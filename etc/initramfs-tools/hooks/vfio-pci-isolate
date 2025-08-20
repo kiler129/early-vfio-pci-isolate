@@ -1,0 +1,30 @@
+#!/bin/sh
+#
+# Includes vfio-pci in initramfs & adds config for devices to isolate
+#
+set -eu
+
+### Support pre-reqs call preamble
+if [ "${1:-}" = "prereqs" ]; then
+  exit 0
+fi
+
+. /usr/share/initramfs-tools/hook-functions
+USER_CFG_FILE="/etc/initramfs-tools/conf.d/vfio-pci-isolate"
+
+# If a vfio-pci options file exists in modprobe.d, warn that it will be ignored in initramfs
+# This is because script in initramfs uses "ids=" parameter, and trying to merge these will
+# result in a disaster.
+if [ -d /etc/modprobe.d ]; then
+  MODPROBE_CFGS="$(grep -R '^options[[:space:]]\+vfio-pci.*ids=' /etc/modprobe.d/ 2>/dev/null || true)"
+    if [ -n "$MODPROBE_CFGS" ]; then
+        echo "W: Your modprobe config contains ids for \"vfio-pci\" - these options will be ignored!" >&2
+        echo "$MODPROBE_CFGS" >&2
+    fi
+fi
+
+if [ -f "${USER_CFG_FILE}" ]; then
+  copy_file config "${USER_CFG_FILE}"
+  manual_add_modules nvme
+  manual_add_modules vfio-pci
+fi

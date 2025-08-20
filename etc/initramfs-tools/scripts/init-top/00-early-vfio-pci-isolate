@@ -1,0 +1,175 @@
+#!/bin/sh
+#
+# Configures VFIO-PCI kernel module early on boot, before rootfs is mounted
+#
+set -eu
+
+### Support pre-reqs call preamble
+if [ "${1:-}" = "prereqs" ]; then
+  exit 0
+fi
+
+### Bring standard initramfs facilities
+. /conf/initramfs.conf
+for conf in conf/conf.d/*; do
+  # shellcheck disable=SC1090
+  [ -f "${conf}" ] && . "${conf}"
+done
+. /scripts/functions
+
+### Include configuration for early vfio-pci isolation
+USER_CFG_FILE="/etc/initramfs-tools/conf.d/vfio-pci-isolate"
+# shellcheck disable=SC1090
+[ -r "$USER_CFG_FILE" ] && . "$USER_CFG_FILE"
+
+# Defaults if config didn't define them
+ISOLATE_NVME_SNS=${ISOLATE_NVME_SNS:-}
+ISOLATE_PCI_IDS=${ISOLATE_PCI_IDS:-}
+
+### Allow kernel cmdline to override the config file
+parse_cmdline() {
+  for x in $(cat /proc/cmdline); do
+    case $x in
+      ISOLATE_NVME_SNS=*)
+        if [ -n "${ISOLATE_NVME_SNS}" ]; then
+          log_warning_msg "Kernel ISOLATE_NVME_SNS overrides value set in ${USER_CFG_FILE}"
+        fi
+        ISOLATE_NVME_SNS=${x#ISOLATE_NVME_SNS=}
+        ;;
+      ISOLATE_PCI_IDS=*)
+        if [ -n "${ISOLATE_PCI_IDS}" ]; then
+          log_warning_msg "Kernel ISOLATE_PCI_IDS overrides value set in ${USER_CFG_FILE}"
+        fi
+        ISOLATE_PCI_IDS=${x#ISOLATE_PCI_IDS=}
+        ;;
+      esac
+    done
+}
+
+### Tries to load a module with arguments
+# Arguments: 1=[module name], 2..n=[optional arguments to module]
+modprobe_try() {
+    mod="$1"; shift || true
+    args="$*"
+
+    if [ -n "$args" ]; then
+        log_begin_msg "Loading $mod with $args"
+    else
+        log_begin_msg "Loading $mod with default options"
+    fi
+
+    if modprobe --use-blacklist --ignore-install "$mod" "$@" 2>/dev/null; then
+        log_end_msg
+        return
+    fi
+
+    # Hard failure: neither loaded nor built-in
+    log_failure_msg "Failed to load $mod${args:+ ($args)}"
+}
+
+### In Linux many subsystems pad S/Ns to 16-20 bytes with spaces or convert cases. This normalizes it for comparison.
+# Arguments: 1=[string to normalize]
+normalize_sn() {
+    printf '%s' "$1" \
+      | tr -d '\r\n' \
+      | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
+      | tr '[:lower:]' '[:upper:]'
+}
+
+### Prints PCIe BDFs for a given NVMe serial number
+# Arguments: 1=[serial numbers, one per line]
+bdfs_for_serial() {
+    want="$(normalize_sn "$1")"
+    for bdfpath in /sys/bus/pci/drivers/nvme/*; do
+        [ -d "$bdfpath" ] || continue
+        bdf=$(basename "$bdfpath")
+        case "$bdf" in
+            ????:??:??.?) : ;;
+            *) continue ;;  # skip 'bind'/'unbind' etc.
+        esac
+        for sp in "$bdfpath"/nvme/nvme*/serial; do
+            [ -f "$sp" ] || continue
+            serial_raw=$(cat "$sp" 2>/dev/null || printf '')
+            serial="$(normalize_sn "$serial_raw")"
+            [ "$serial" = "$want" ] && printf '%s\n' "$bdf"
+        done
+    done
+}
+
+### Unbinds device from NVMe driver
+# Arguments: 1=[PCIe BDF]
+unbind_from_nvme() {
+    bdf="$1"
+    if [ -w /sys/bus/pci/drivers/nvme/unbind ]; then
+        printf '%s' "$bdf" > /sys/bus/pci/drivers/nvme/unbind
+        log_success_msg "Unbound $bdf device from nvme driver"
+    else
+        log_warning_msg "nvme /unbind not writable for $bdf (already unbound?)"
+    fi
+}
+
+### Sets "vfio-pci" as a driver for a given device. Device must be unbound already.
+# Arguments: 1=[PCIe BDF]
+set_driver_override_vfio() {
+    bdf="$1"
+    devDir="/sys/bus/pci/devices/$bdf"
+    if [ -w "${devDir}/driver_override" ]; then
+        printf '%s' "vfio-pci" > "$devDir/driver_override"
+        log_success_msg "Set driver_override=vfio-pci for $bdf"
+    else
+        log_warning_msg "Cannot set driver_override for $bdf - /driver_override not writable"
+    fi
+}
+
+### Isolates NVMe devices by their serial number
+# Arguments: 1=[comma-separated list of NVMe S/Ns]
+isolate_nvme_devices() {
+  devList="$1"
+  log_begin_msg "Isolating NVMe by serial(s): ${devList}"
+  modprobe_try nvme
+  sleep 2 # let it settle with larger number of devices
+
+  oldIFS=$IFS
+  IFS=,
+  set -- $ISOLATE_NVME_SNS
+  IFS=$oldIFS
+
+  for want in "$@"; do
+      [ -n "$want" ] || continue
+      found_any=0
+      for bdf in $(bdfs_for_serial "$want"); do
+          found_any=1
+          log_begin_msg "Found NVMe with S/N=${want} at BDF=${bdf}"
+          unbind_from_nvme "$bdf"
+          set_driver_override_vfio "$bdf"
+          log_end_msg
+      done
+      [ "$found_any" -eq 1 ] || log_warning_msg "No NVMe device found with serial '$want'"
+  done
+
+  log_end_msg
+}
+
+#####
+main() {
+    parse_cmdline
+
+    #bind_list=""
+    # Step 1: Isolate NVMe devices by S/N
+    #   Finds NVMe devices with given S/N, unbinds them from nvme driver, and
+    #   set driver overwrite to vfio-pci (see step 2)
+    if [ -n "${ISOLATE_NVME_SNS:-}" ]; then
+      isolate_nvme_devices "${ISOLATE_NVME_SNS}"
+    fi
+
+    # Step 2: Load vfio-pci module
+    #  This will bind all configured VID:DID PCIe pairs to vfio-pci, as well as ensure
+    #  that NVMe devices from step 1 above are bound by the vfio-pci driver.
+    if [ -n "${ISOLATE_PCI_IDS:-}" ]; then
+        modprobe_try vfio-pci "ids=${ISOLATE_PCI_IDS}"
+    else
+        modprobe_try vfio-pci
+    fi
+}
+
+main "$@"

@@ -1,0 +1,12 @@
+#
+# Configuration for early "vfio-pci" devices isolation
+# See http://github.com/kiler129/early-vfio-pci-isolate
+#
+
+# Comma-separated list of VID:DID of PCIe devices
+# Do not list devices using "ISOLATE_NVME_SNS" here.
+ISOLATE_PCI_IDS=""
+
+# Comma-separated list of NVMe disks serial numbers that
+# should be isolated from the host.
+ISOLATE_NVME_SNS=""
