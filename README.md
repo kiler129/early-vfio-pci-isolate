@@ -131,3 +131,36 @@ support it out of the box.
 It's worth mentioning that the guaranteed-globally-unique identifier for SSDs is usually EUI64. However, it is a 
 property of an NVMe namespace and not device. Thus, it is only identifying devices on consumer drives that don't support
 more than one namespace and happen to print EUI64 on the label.
+
+## Useful commands
+Here's a list of common commands you may need while playing with `vfio-pci` isolation. It's mostly here to save ~~anyone~~
+myself from googling *"how to do X"*.
+
+### Check if the proper drive is in use
+```shell
+# Query by VID:DID
+# lspci -knn -d '144d:a80a'
+45:00.0 Non-Volatile memory controller [0108]: Samsung Electronics Co Ltd NVMe SSD Controller PM9A1/PM9A3/980PRO [144d:a80a]
+	Subsystem: Samsung Electronics Co Ltd NVMe SSD Controller PM9A1/PM9A3/980PRO (SSD 980 PRO) [144d:a801]
+	Kernel driver in use: vfio-pci
+	Kernel modules: nvme
+
+# Query by address
+# lspci -knn -s '0000:c1:00.0'
+c1:00.0 Non-Volatile memory controller [0108]: Samsung Electronics Co Ltd NVMe SSD Controller PM9A1/PM9A3/980PRO [144d:a80a]
+	Subsystem: Samsung Electronics Co Ltd NVMe SSD Controller PM9A1/PM9A3/980PRO (SSD 980 PRO) [144d:a801]
+	Kernel driver in use: vfio-pci
+	Kernel modules: nvme
+```
+
+### Rebind NVMe to host without reboot
+```shell
+# echo '0000:c1:00.0' > /sys/bus/pci/drivers/vfio-pci/unbind
+# echo '0000:c1:00.0' > /sys/bus/pci/drivers/nvme/bind
+# dmesg | tail -n 10
+...
+[559739.769676] nvme nvme0: pci function 0000:c1:00.0
+[559739.780328] nvme nvme0: D3 entry latency set to 10 seconds
+[559739.802114] nvme nvme0: 64/0/0 default/read/poll queues
+[559739.820818]  nvme0n1: p1 p2 p3 p4
+```
